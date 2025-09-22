@@ -1,0 +1,16 @@
+alertmanager:
+  enabled: true
+  config:
+    global:
+      resolve_timeout: 5m
+    route:
+      receiver: eda-webhook
+      group_by: [alertname]
+      group_wait: 10s
+      group_interval: 30s
+      repeat_interval: 1h
+    receivers:
+      - name: eda-webhook
+        webhook_configs:
+          - url: "http://eda-listener.eda.svc.cluster.local:5001/alerts"
+            send_resolved: true

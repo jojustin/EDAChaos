@@ -1,0 +1,20 @@
+# cpu-stress.yaml
+apiVersion: chaos-mesh.org/v1alpha1
+kind: StressChaos
+metadata:
+  name: cpu-stress
+  namespace: chaos-testing
+spec:
+  mode: all
+  duration: "5m"
+  selector:
+    namespaces: ["default"]
+    labelSelectors:
+      app: nginx
+    podPhaseSelectors: ["Running"]
+  containerNames:
+    - nginx
+  stressors:
+    cpu:
+      workers: 2
+      load: 100

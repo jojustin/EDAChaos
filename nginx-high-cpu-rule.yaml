@@ -1,0 +1,19 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: nginx-high-cpu
+  namespace: monitoring
+  labels:
+    release: monitoring   # MUST match kube-prometheus-stack release name
+spec:
+  groups:
+    - name: nginx.rules
+      rules:
+        - alert: HighCPUUsage
+          expr: sum(rate(container_cpu_usage_seconds_total{namespace="default",pod=~"nginx-.*"}[2m])) > 0.5
+          for: 30s
+          labels:
+            severity: warning
+          annotations:
+            summary: "Nginx CPU usage is high ({{ $value | printf \"%.3f\" }} cores)"
+            currentValue: "{{ $value }}"

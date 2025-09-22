@@ -1,0 +1,218 @@
+apiVersion: v1
+kind: Namespace
+metadata: { name: eda }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: eda-sa, namespace: eda }
+---
+# RBAC: read logs + restart deployments in 'default'
+kind: Role
+apiVersion: rbac.authorization.k8s.io/v1
+metadata: { name: eda-remediation-role, namespace: default }
+rules:
+  - apiGroups: [""]
+    resources: ["pods","pods/log"]
+    verbs: ["get","list","watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get","list","watch","patch"]
+---
+kind: RoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata: { name: eda-remediation-rb, namespace: default }
+subjects:
+  - kind: ServiceAccount
+    name: eda-sa
+    namespace: eda
+roleRef:
+  kind: Role
+  name: eda-remediation-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: eda-files, namespace: eda }
+data:
+  inventory.yml: |
+    all:
+      hosts:
+        localhost:
+          ansible_connection: local
+
+  ruleset.yml: |
+    ---
+    - name: Security Chaos Auto-Remediation
+      hosts: localhost
+      sources:
+        - ansible.eda.alertmanager:
+            host: 0.0.0.0
+            port: 5001
+            endpoint: /alerts
+      rules:
+        - name: High CPU from Alertmanager
+          condition: event.alert.labels.alertname == "HighCPUUsage"
+          action:
+            run_playbook:
+              name: /app/remediate.yml
+              extra_vars:
+                event: "{{ event }}"
+
+  remediate.yml: |
+    ---
+    - name: Remediate High CPU
+      hosts: localhost
+      gather_facts: false
+      vars:
+         github_owner: "<githubowner>"
+         github_repo:  "<github repo where summary issue to be created>" 
+         github_api: "{{ lookup('env','GITHUB_API_BASE') | default('https://api.github.com', true) }}"
+      tasks:
+        - name: Normalize incoming event (safe default)
+          set_fact:
+            evt: "{{ event | default({}, true) }}"
+        - name: Pick first alert regardless of 'alert' vs 'alerts[]'
+          set_fact:
+            a: >-
+              {{
+                (
+                  (evt.alerts | default([])) | first
+                )
+                | default(evt.alert | default({}, true), true)
+              }}
+
+        - name: Dump nginx logs
+          command: kubectl logs deployment/nginx -n default
+          register: logs_out
+          changed_when: false
+          failed_when: false
+
+        - name: Restart nginx
+          command: kubectl -n default rollout restart deployment/nginx
+        - name: Build trimmed log tail
+          set_fact:
+            logs_tail: "{{ (logs_out.stdout | default('')).splitlines()[-150:] | join('\n') }}"
+
+        # Give metrics-server a scrape (15-30s) after injection/rollout
+        - name: Wait a bit for metrics-server to scrape
+          pause:
+            seconds: 20
+
+        # Wait until we actually see non-zero CPU for nginx
+        - name: Wait up to 90s for non-zero CPU on nginx
+          shell: >
+            kubectl -n default top pod -l app=nginx --containers --no-headers |
+            awk '{gsub(/m/,"",$3); sum += $3} END {print sum+0}'
+          register: cpu_sum
+          retries: 18
+          delay: 5
+          until: (cpu_sum.stdout | int) > 0
+          changed_when: false
+          failed_when: false
+
+        # Now capture detailed per-container lines (this is what you'll post)
+        - name: Get per-container CPU stats after spike
+          command: kubectl -n default top pod -l app=nginx --containers --no-headers
+          register: cpu_top
+          changed_when: false
+          failed_when: false
+
+        - name: Debug CPU stats output
+          debug:
+            msg: "rc={{ cpu_top.rc }}, stdout='{{ cpu_top.stdout }}', stderr='{{ cpu_top.stderr }}'"
+
+        - name: Consolidate CPU stats string
+          set_fact:
+            cpu_stats: >-
+              {{ (cpu_top.stdout | trim) if (cpu_top.stdout | trim) != '' else "metrics not available" }}
+
+        - name: Build issue fields
+          set_fact:
+            issue_title: >-
+              [EDA] {{ (evt.alert.labels.alertname | default('Alert')) }} auto-remediation triggered
+            issue_body: |
+              **Alert:** {{ evt.alert.labels.alertname | default('unknown') }}
+              **Summary:** {{ evt.alert.annotations.summary | default('n/a') }} 
+              **Namespace:** {{ evt.alert.labels.namespace | default('default') }} 
+              
+              **Actions Taken:**
+              - Collected nginx logs
+              - Restarted nginx Deployment
+
+              **CPU Stats:**
+              ```
+              {{ cpu_stats }}
+              ```
+
+              **Log tail (last 150 lines):**
+              ```
+              {{ logs_tail }}
+              ```
+        - name: Create GitHub issue
+          uri:
+            url: "{{ github_api }}/repos/{{ github_owner }}/{{ github_repo }}/issues"
+            method: POST
+            headers:
+              Authorization: "token <github token>"
+              Accept: "application/vnd.github+json"
+            body_format: json
+            body:
+              title: "{{ issue_title }}"
+              labels: ["eda", "auto-remediation", "{{ evt.alert.labels.severity | default('info') }}"]
+              body: "{{ issue_body }}"
+          register: gh
+          failed_when: gh.status not in [200, 201]
+
+        - name: Show created issue URL
+          debug:
+           msg: "Created GitHub issue: {{ gh.json.html_url | default('no url returned') }}"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: eda-listener, namespace: eda }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: eda-listener } }
+  template:
+    metadata: { labels: { app: eda-listener } }
+    spec:
+      serviceAccountName: eda-sa
+      containers:
+        - name: eda
+          image: python:3.10-slim
+          ports: [ { containerPort: 5001 } ]
+          volumeMounts: [ { name: eda-files, mountPath: /app } ]
+          command: ["/bin/sh","-c"]
+          args:
+            - |
+              set -e
+              # Java 21 headless (Debian trixie, arm64 OK)
+              apt-get update
+              apt-get install -y --no-install-recommends openjdk-21-jdk-headless curl ca-certificates
+              update-ca-certificates
+              java -version
+              # kubectl matching ARCH
+              ARCH="$(dpkg --print-architecture)"
+              REL=$(curl -fsSL https://storage.googleapis.com/kubernetes-release/release/stable.txt)
+              curl -fsSL -o /usr/local/bin/kubectl \
+                "https://storage.googleapis.com/kubernetes-release/release/${REL}/bin/linux/${ARCH}/kubectl"
+              chmod +x /usr/local/bin/kubectl
+              kubectl version --client --output=yaml || true
+              # EDA tooling
+              pip install --no-cache-dir ansible ansible-rulebook
+              ansible-galaxy collection install ansible.eda
+              # Run
+              exec ansible-rulebook --rulebook /app/ruleset.yml --inventory /app/inventory.yml -v
+      volumes:
+        - name: eda-files
+          configMap: { name: eda-files }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: eda-listener, namespace: eda }
+spec:
+  selector: { app: eda-listener }
+  ports:
+    - name: http
+      port: 5001
+      targetPort: 5001
