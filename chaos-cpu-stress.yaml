@@ -1,0 +1,7 @@
+- name: Inject CPU stress using ChaosMesh
+  hosts: localhost
+  tasks:
+    - name: Apply cpu-stress.yaml
+      kubernetes.core.k8s:
+        state: present
+        src: files/cpu-stress.yaml
